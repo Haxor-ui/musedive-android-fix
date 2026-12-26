@@ -72,8 +72,16 @@ class PilotAccessibilityService : AccessibilityService() {
      * flicker does not flap the pause.
      */
     private fun trackWakeForeground(event: AccessibilityEvent) {
-        if (event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
-        val pkg = event.packageName?.toString() ?: return
+        // Assistant sheets can dismiss without a window-state change for the
+        // app underneath, leaving a stale "Muse in foreground" that paused
+        // wake listening forever (test24 single-use). Windows-changed events
+        // re-read the active window's package so the signal unsticks.
+        val pkg = when (event.eventType) {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> event.packageName?.toString()
+            AccessibilityEvent.TYPE_WINDOWS_CHANGED ->
+                runCatching { rootInActiveWindow?.packageName?.toString() }.getOrNull()
+            else -> return
+        } ?: return
         if (pkg == "com.android.systemui" || pkg == lastWakeForegroundPkg) return
         lastWakeForegroundPkg = pkg
         gg.neighbor.musedive.bridge.WakeForeground.write(this, pkg)

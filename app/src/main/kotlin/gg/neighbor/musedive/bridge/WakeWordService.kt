@@ -128,8 +128,9 @@ class WakeWordService : Service() {
             val embRing = ArrayDeque<FloatArray>()
             var listening = false
             var yielding = false
-            var yieldedAt = 0L
             var cooldownUntil = 0L
+            var resumeFailures = 0
+            var lastPausedHeartbeat = 0L
             var pauseReason = ""
             var museForeground = false
             var lastForegroundCheck = 0L
@@ -149,11 +150,16 @@ class WakeWordService : Service() {
 
             while (running) {
                 val now = SystemClock.elapsedRealtime()
-                if (yielding) {
-                    val waited = now - yieldedAt
-                    if (now >= cooldownUntil && audio.activeRecordingConfigurations.isEmpty() &&
-                        (!audio.isMusicActive || waited >= 60_000)
-                    ) yielding = false
+                // Yield is a fixed cooldown only. Waiting for recording
+                // configurations to empty deadlocked test24 into single-use:
+                // Muse's voice session can keep a recording configuration
+                // alive long after the interaction, so yielding never
+                // cleared and listening never resumed. Muse-foreground,
+                // other-app-recording and call are independent pause
+                // reasons below and cover the real mic conflicts.
+                if (yielding && now >= cooldownUntil) {
+                    yielding = false
+                    WakeDiag.stage(this, "cooldown over; resuming when pause reasons clear")
                 }
                 if (now - lastForegroundCheck >= 250) {
                     lastForegroundCheck = now
@@ -187,6 +193,13 @@ class WakeWordService : Service() {
                         pauseReason = reason
                         WakeDiag.stage(this, "paused: $reason")
                     }
+                    if (now - lastPausedHeartbeat >= 10_000) {
+                        lastPausedHeartbeat = now
+                        WakeDiag.stage(this, "paused heartbeat: $reason " +
+                            "foreground=${WakeForeground.read(this)} " +
+                            "recordingConfigs=${audio.activeRecordingConfigurations.size} " +
+                            "mode=${audio.mode}")
+                    }
                     Thread.sleep(250); continue
                 }
                 if (pauseReason.isNotEmpty()) {
@@ -194,10 +207,36 @@ class WakeWordService : Service() {
                     pauseReason = ""
                 }
                 if (!listening) {
-                    record!!.startRecording()
-                    if (record!!.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                    // After a pause released the mic to Muse, startRecording
+                    // on the stopped AudioRecord can silently fail to reach
+                    // RECORDING (test24 single-use: this retried forever
+                    // with no log and no mic). Recreate the AudioRecord
+                    // after a few failures instead of spinning on a dead one.
+                    val started = runCatching {
+                        record!!.startRecording()
+                        record!!.recordingState == AudioRecord.RECORDSTATE_RECORDING
+                    }.getOrDefault(false)
+                    if (!started) {
+                        resumeFailures++
+                        WakeDiag.stage(this, "resume failed attempt=$resumeFailures " +
+                            "state=${runCatching { record!!.state }.getOrNull()} " +
+                            "recordingState=${runCatching { record!!.recordingState }.getOrNull()}")
+                        if (resumeFailures >= 3) {
+                            runCatching { record!!.stop() }
+                            runCatching { record!!.release() }
+                            record = AudioRecord(
+                                MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000,
+                                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
+                                maxOf(minBuf, 16000))
+                            resumeFailures = 0
+                            WakeDiag.stage(this, "AudioRecord recreated state=${record!!.state}")
+                            if (record!!.state != AudioRecord.STATE_INITIALIZED) {
+                                fail("microphone unavailable on resume"); return
+                            }
+                        }
                         Thread.sleep(1000); continue
                     }
+                    resumeFailures = 0
                     listening = true
                     WakeDiag.stage(this, "recording started; entering score loop")
                 }
@@ -207,7 +246,7 @@ class WakeWordService : Service() {
                     var filled = 0
                     while (filled < CHUNK && running) {
                         val n = record!!.read(chunk, filled, CHUNK - filled)
-                        if (n < 0) { fail("microphone read error $n"); return }
+                        if (n < 0) throw IllegalStateException("microphone read error $n")
                         if (n == 0) { Thread.sleep(20); continue }
                         filled += n
                     }
@@ -218,6 +257,7 @@ class WakeWordService : Service() {
 
                     val score = scoreChunk(env!!, mel!!, emb!!, clf!!, rawTail, melRing, embRing)
                     if (score != null) {
+                        restarts = 0
                         scoreCount++
                         if (score > maxScore) maxScore = score
                         if (!firstScoreDone) {
@@ -230,8 +270,7 @@ class WakeWordService : Service() {
                             WakeDiag.stage(this, "KEYWORD detected: ya_lana score=$score threshold=$threshold")
                             resetBuffers()
                             yielding = true
-                            yieldedAt = SystemClock.elapsedRealtime()
-                            cooldownUntil = yieldedAt + COOLDOWN_MS
+                            cooldownUntil = SystemClock.elapsedRealtime() + COOLDOWN_MS
                             WakeDiag.stage(this, "cooldown ${COOLDOWN_MS}ms after trigger")
                             onWake()
                             continue
@@ -246,11 +285,18 @@ class WakeWordService : Service() {
                         maxScore = 0f
                     }
                 } catch (e: Throwable) {
+                    // Recover in place: stop + recreate AudioRecord on resume.
+                    // Never die single-use from a transient mic/model error;
+                    // only repeated failures within a short window are fatal.
                     WakeDiag.stage(this, "FAILED iter $iteration: ${e.javaClass.name}: ${e.message} (restarts=$restarts)")
-                    if (restarts >= 1) { fail("wake loop failed: ${e.javaClass.simpleName}: ${e.message}"); break }
+                    if (restarts >= 5) { fail("wake loop failed: ${e.javaClass.simpleName}: ${e.message}"); break }
                     restarts++
+                    runCatching { record!!.stop() }
+                    listening = false
+                    resumeFailures = 3 // force recreation on next resume
                     resetBuffers()
-                    WakeDiag.stage(this, "buffers reset after failure")
+                    WakeDiag.stage(this, "recovering: buffers reset, AudioRecord will be recreated")
+                    Thread.sleep(1000)
                 }
             }
         } catch (e: Throwable) {
