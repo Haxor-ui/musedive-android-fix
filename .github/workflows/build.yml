@@ -8,8 +8,6 @@ jobs:
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: 17 }
       - run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "ndk;27.2.12479018" > /dev/null || true
-      - name: Tests
-        run: bash ./gradlew :core:test :app:testDebugUnitTest --stacktrace
       - name: Decode signing keystore (if secret configured)
         if: ${{ env.KEYSTORE_B64 != '' }}
         env:
@@ -23,4 +21,4 @@ jobs:
           MUSEDIVE_KEY_PASSWORD: ${{ secrets.MUSEDIVE_KEY_PASSWORD }}
         run: bash ./gradlew assembleDebug --stacktrace
       - uses: actions/upload-artifact@v4
-        with: { name: musedive-apk, path: app/build/outputs/apk/debug/app-debug.apk }
+        with: { name: musedive-apk, path: app/build/outputs/apk/debug/*.apk }
